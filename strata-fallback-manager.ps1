@@ -1,226 +1,221 @@
-# Strata Fallback Manager - GUI for selecting fallback models (PORTABLE VERSION)
+# strata-fallback-manager.ps1 — V2 GUI: hierarchy, retries, sensitivity, status, history
+# GUI for configuring the Strata fallback hierarchy.
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Auto-detect Strata install directory
-$installDir = Join-Path $env:LOCALAPPDATA "Strata\install"
+$HermesDir  = Join-Path $env:LOCALAPPDATA "hermes"
+$ConfigFile = Join-Path $HermesDir "fallback-config.json"
+$EventsFile = Join-Path $HermesDir "fallback-events.log"
+$StateFile  = Join-Path $HermesDir "fallback-state.json"
 
-if (!(Test-Path $installDir)) {
-    [System.Windows.Forms.MessageBox]::Show("Strata install directory not found at:`n$installDir", "Error")
-    exit
+function Get-InstalledModels {
+    $models = @()
+    foreach ($file in (Get-ChildItem "$env:LOCALAPPDATA\Strata\install" -Filter "*.json" | Sort-Object Name)) {
+        try {
+            $j = Get-Content $file.FullName | ConvertFrom-Json
+            if ($j.model_name) { $models += $j.model_name }
+        } catch {}
+    }
+    return $models
 }
 
-# Get installed models from Strata install directory
-$modelFiles = Get-ChildItem $installDir -Filter "*.json" | Where-Object { $_.Name -notmatch '\.(bak|log)$' }
-
-if ($modelFiles.Count -eq 0) {
-    [System.Windows.Forms.MessageBox]::Show("No models found in Strata install directory.", "Error")
-    exit
-}
-
-# Build model list with friendly names and auto-detected families
-$modelList = @()
-foreach ($file in $modelFiles) {
-    try {
-        $json = Get-Content $file.FullName | ConvertFrom-Json
-        $modelName = $json.model_name
-        if ($modelName) {
-            # Auto-detect family from model name patterns
-            $family = switch -Regex ($modelName) {
-                "^qwen"       { "qwen4-35b-a3b" }
-                "^glimmer"    { "glimmer" }
-                "^nemochonk"  { "nemochonk" }
-                "^mistral"    { "mistral" }
-                "^llama"      { "llama" }
-                default       { $modelName }
-            }
-            
-            # Extract friendly name from model_name
-            $friendlyName = $modelName -replace '-gsq-rco-', ' ' -replace '-iq3_', ' IQ3_' -replace '-iq4_', ' IQ4_' -replace '-ud-', ' UD-' -replace '-ad-', ' AD-' -replace '-chs-', ' CHS-' -replace '_abliterated', ' (Abliterated)' -replace '_', ' '
-            
-            $modelList += [PSCustomObject]@{
-                Name = $modelName
-                FriendlyName = $friendlyName
-                Family = $family
-                File = $file.FullName
-            }
-        }
-    } catch {
-        # Skip malformed JSON
+function Get-Config {
+    if (Test-Path $ConfigFile) {
+        try { return Get-Content $ConfigFile -Raw | ConvertFrom-Json } catch {}
+    }
+    return [PSCustomObject]@{
+        primary_model = "qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated"
+        fallback_models = @("glimmer-gsq-rco-chips-iq3_xxs")
+        bidirectional = $true
+        enabled = $true
+        max_retries = 3
+        sensitivity = 4
+        strata_port = 8080
     }
 }
 
-if ($modelList.Count -eq 0) {
-    [System.Windows.Forms.MessageBox]::Show("No valid models found.", "Error")
-    exit
-}
-
-# Auto-detect Strata port from running processes or config
-$strataPort = 8080  # default
-try {
-    $response = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/models" -TimeoutSec 3
-    if ($response.data.Count -gt 0) {
-        $strataPort = 8080
-    }
-} catch {
-    # Try to detect from strata config or processes
+function Get-LiveModel {
     try {
-        $strataProcess = Get-Process -Name "strata" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($strataProcess) {
-            # Default to 8080 if we can't detect the actual port
-            $strataPort = 8080
-        }
-    } catch {}
+        $cfg = Get-Config
+        $port = $cfg.strata_port -or 8080
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/models" -TimeoutSec 3
+        return ($resp.Content | ConvertFrom-Json).data[0].id
+    } catch { return "unknown (Strata not running)" }
 }
 
-# Create main form
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "Strata Fallback Manager"
-$form.Size = New-Object System.Drawing.Size(650, 600)
+$installed = Get-InstalledModels
+$config = Get-Config
+
+# --- Form ---
+$form = New-Object Windows.Forms.Form
+$form.Text = "Strata Fallback Manager — V2"
+$form.Size = New-Object Drawing.Size(700, 560)
 $form.StartPosition = "CenterScreen"
-$form.FormBorderStyle = "FixedDialog"
-$form.MaximizeBox = $false
 
-# Add labels and dropdowns
-$label1 = New-Object System.Windows.Forms.Label
-$label1.Text = "Primary Model:"
-$label1.Location = New-Object System.Drawing.Point(20, 20)
-$label1.AutoSize = $true
-$form.Controls.Add($label1)
+# Primary model dropdown
+$lblPrimary = New-Object Windows.Forms.Label
+$lblPrimary.Text = "Primary model:"
+$lblPrimary.Location = New-Object Drawing.Point(20, 20)
+$lblPrimary.Size = New-Object Drawing.Size(140, 20)
+$form.Controls.Add($lblPrimary)
 
-$primaryCombo = New-Object System.Windows.Forms.ComboBox
-$primaryCombo.Location = New-Object System.Drawing.Point(20, 45)
-$primaryCombo.Size = New-Object System.Drawing.Size(600, 30)
-$primaryCombo.DropDownStyle = "DropDownList"
-foreach ($model in $modelList) {
-    [void]$primaryCombo.Items.Add($model.FriendlyName)
+$cmbPrimary = New-Object Windows.Forms.ComboBox
+$cmbPrimary.Location = New-Object Drawing.Point(170, 15)
+$cmbPrimary.Size = New-Object Drawing.Size(480, 25)
+foreach ($m in $installed) { $cmbPrimary.Items.Add($m) }
+$cmbPrimary.SelectedItem = $config.primary_model
+$form.Controls.Add($cmbPrimary)
+
+# Fallback hierarchy list (ordered, priority = top first)
+$lblFallback = New-Object Windows.Forms.Label
+$lblFallback.Text = "Fallback hierarchy (priority order):"
+$lblFallback.Location = New-Object Drawing.Point(20, 55)
+$lblFallback.Size = New-Object Drawing.Size(260, 20)
+$form.Controls.Add($lblFallback)
+
+$lstFallback = New-Object Windows.Forms.ListBox
+$lstFallback.Location = New-Object Drawing.Point(20, 80)
+$lstFallback.Size = New-Object Drawing.Size(640, 110)
+foreach ($m in $config.fallback_models) { $lstFallback.Items.Add($m) }
+$form.Controls.Add($lstFallback)
+
+$cmbAddModel = New-Object Windows.Forms.ComboBox
+$cmbAddModel.Location = New-Object Drawing.Point(20, 200)
+$cmbAddModel.Size = New-Object Drawing.Size(640, 25)
+foreach ($m in $installed) { $cmbAddModel.Items.Add($m) }
+$form.Controls.Add($cmbAddModel)
+
+$btnAdd = New-Object Windows.Forms.Button
+$btnAdd.Text = "Add to hierarchy"
+$btnAdd.Location = New-Object Drawing.Point(20, 235)
+$btnAdd.Size = New-Object Drawing.Size(140, 30)
+$btnAdd.Add_Click({ $lstFallback.Items.Add($cmbAddModel.SelectedItem) })
+$form.Controls.Add($btnAdd)
+
+$btnRemove = New-Object Windows.Forms.Button
+$btnRemove.Text = "Remove selected"
+$btnRemove.Location = New-Object Drawing.Point(170, 235)
+$btnRemove.Size = New-Object Drawing.Size(140, 30)
+$btnRemove.Add_Click({ $lstFallback.Items.Remove($lstFallback.SelectedItem) })
+$form.Controls.Add($btnRemove)
+
+# Max retries
+$lblRetries = New-Object Windows.Forms.Label
+$lblRetries.Text = "Maximum retries per task:"
+$lblRetries.Location = New-Object Drawing.Point(20, 280)
+$lblRetries.Size = New-Object Drawing.Size(180, 20)
+$form.Controls.Add($lblRetries)
+
+$numRetries = New-Object Windows.Forms.NumericUpDown
+$numRetries.Location = New-Object Drawing.Point(210, 275)
+$numRetries.Size = New-Object Drawing.Size(80, 25)
+$numRetries.Minimum = 1
+$numRetries.Maximum = 10
+$numRetries.Value = $config.max_retries
+$form.Controls.Add($numRetries)
+
+# Sensitivity
+$lblSens = New-Object Windows.Forms.Label
+$lblSens.Text = "Failure sensitivity (repeats to trigger):"
+$lblSens.Location = New-Object Drawing.Point(20, 315)
+$lblSens.Size = New-Object Drawing.Size(260, 20)
+$form.Controls.Add($lblSens)
+
+$cmbSens = New-Object Windows.Forms.ComboBox
+$cmbSens.Location = New-Object Drawing.Point(290, 310)
+$cmbSens.Size = New-Object Drawing.Size(80, 25)
+$cmbSens.Items.Add("3"); $cmbSens.Items.Add("4"); $cmbSens.Items.Add("5")
+$cmbSens.SelectedItem = "$($config.sensitivity)"
+$form.Controls.Add($cmbSens)
+
+# Checkboxes
+$chkEnabled = New-Object Windows.Forms.CheckBox
+$chkEnabled.Text = "Enable automatic recovery"
+$chkEnabled.Location = New-Object Drawing.Point(20, 355)
+$chkEnabled.Size = New-Object Drawing.Size(200, 20)
+$chkEnabled.Checked = $config.enabled
+$form.Controls.Add($chkEnabled)
+
+$chkBi = New-Object Windows.Forms.CheckBox
+$chkBi.Text = "Bidirectional fallback (fallback can return to primary)"
+$chkBi.Location = New-Object Drawing.Point(20, 380)
+$chkBi.Size = New-Object Drawing.Size(380, 20)
+$chkBi.Checked = $config.bidirectional
+$form.Controls.Add($chkBi)
+
+# Status labels
+$lblLive = New-Object Windows.Forms.Label
+$lblLive.Text = "Live model: $($Get-LiveModel)"
+$lblLive.Location = New-Object Drawing.Point(20, 415)
+$lblLive.Size = New-Object Drawing.Size(640, 20)
+$form.Controls.Add($lblLive)
+
+$lblTask = New-Object Windows.Forms.Label
+$lblTask.Text = "Task status: idle"
+$lblTask.Location = New-Object Drawing.Point(20, 440)
+$lblTask.Size = New-Object Drawing.Size(640, 20)
+$form.Controls.Add($lblTask)
+
+# History
+$lblHist = New-Object Windows.Forms.Label
+$lblHist.Text = "Recent fallback events:"
+$lblHist.Location = New-Object Drawing.Point(20, 470)
+$lblHist.Size = New-Object Drawing.Size(180, 20)
+$form.Controls.Add($lblHist)
+
+$txtHist = New-Object Windows.Forms.TextBox
+$txtHist.Location = New-Object Drawing.Point(20, 495)
+$txtHist.Size = New-Object Drawing.Size(640, 55)
+$txtHist.Multiline = $true
+$txtHist.ScrollBars = "Vertical"
+$txtHist.ReadOnly = $true
+if (Test-Path $EventsFile) {
+    $txtHist.Text = (Get-Content $EventsFile -Tail 20) -join "`r`n"
 }
-$form.Controls.Add($primaryCombo)
-
-$label2 = New-Object System.Windows.Forms.Label
-$label2.Text = "Fallback Model:"
-$label2.Location = New-Object System.Drawing.Point(20, 90)
-$label2.AutoSize = $true
-$form.Controls.Add($label2)
-
-$fallbackCombo = New-Object System.Windows.Forms.ComboBox
-$fallbackCombo.Location = New-Object System.Drawing.Point(20, 115)
-$fallbackCombo.Size = New-Object System.Drawing.Size(600, 30)
-$fallbackCombo.DropDownStyle = "DropDownList"
-foreach ($model in $modelList) {
-    [void]$fallbackCombo.Items.Add($model.FriendlyName)
-}
-$form.Controls.Add($fallbackCombo)
-
-# Bidirectional toggle
-$bidirectionalCheck = New-Object System.Windows.Forms.CheckBox
-$bidirectionalCheck.Text = "Enable bidirectional fallback (if fallback fails, return to primary)"
-$bidirectionalCheck.Location = New-Object System.Drawing.Point(20, 160)
-$bidirectionalCheck.Size = New-Object System.Drawing.Size(600, 25)
-$bidirectionalCheck.Checked = $true
-$form.Controls.Add($bidirectionalCheck)
-
-$label3 = New-Object System.Windows.Forms.Label
-$label3.Text = "Current Live Model:"
-$label3.Location = New-Object System.Drawing.Point(20, 200)
-$label3.AutoSize = $true
-$form.Controls.Add($label3)
-
-$liveLabel = New-Object System.Windows.Forms.Label
-$liveLabel.Location = New-Object System.Drawing.Point(20, 225)
-$liveLabel.Size = New-Object System.Drawing.Size(600, 25)
-$liveLabel.Text = "Checking..."
-$form.Controls.Add($liveLabel)
-
-# Get current live model
-try {
-    $response = Invoke-RestMethod -Uri "http://127.0.0.1:$strataPort/v1/models" -TimeoutSec 5
-    if ($response.data.Count -gt 0) {
-        $liveLabel.Text = $response.data[0].id
-    } else {
-        $liveLabel.Text = "No model loaded"
-    }
-} catch {
-    $liveLabel.Text = "Strata not responding on port $strataPort"
-}
+$form.Controls.Add($txtHist)
 
 # Save button
-$saveButton = New-Object System.Windows.Forms.Button
-$saveButton.Text = "Save Fallback Configuration"
-$saveButton.Location = New-Object System.Drawing.Point(20, 270)
-$saveButton.Size = New-Object System.Drawing.Size(200, 40)
-$saveButton.Add_Click({
-    $primaryIndex = $primaryCombo.SelectedIndex
-    $fallbackIndex = $fallbackCombo.SelectedIndex
-    
-    if ($primaryIndex -lt 0 -or $fallbackIndex -lt 0) {
-        [System.Windows.Forms.MessageBox]::Show("Please select both primary and fallback models.", "Error")
-        return
+$btnSave = New-Object Windows.Forms.Button
+$btnSave.Text = "Save Configuration"
+$btnSave.Location = New-Object Drawing.Point(20, 520)
+$btnSave.Size = New-Object Drawing.Size(160, 30)
+$btnSave.Add_Click({
+    $hierarchy = @()
+    foreach ($item in $lstFallback.Items) { $hierarchy += $item }
+    $cfg = [PSCustomObject]@{
+        primary_model    = $cmbPrimary.SelectedItem
+        fallback_models  = $hierarchy
+        bidirectional    = $chkBi.Checked
+        enabled         = $chkEnabled.Checked
+        max_retries     = [int]$numRetries.Value
+        sensitivity     = [int]$cmbSens.SelectedItem
+        strata_port     = 8080
     }
-    
-    $primaryModel = $modelList[$primaryIndex]
-    $fallbackModel = $modelList[$fallbackIndex]
-    
-    # Save to config file (portable path)
-    $configDir = Join-Path $env:LOCALAPPDATA "hermes"
-    if (!(Test-Path $configDir)) {
-        New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    Set-Content -Path $ConfigFile -Value ($cfg | ConvertTo-Json -Depth 3) -Encoding UTF8
+    # Reset state when config changes
+    if (Test-Path $StateFile) {
+        $s = Get-Content $StateFile -Raw | ConvertFrom-Json
+        $s.retry_count = 0
+        $s.attempted_models = @()
+        $s.fail_count = 0
+        Set-Content -Path $StateFile -Value ($s | ConvertTo-Json -Depth 3) -Encoding UTF8
     }
-    
-    $config = @{
-        primary_model = $primaryModel.Name
-        fallback_model = $fallbackModel.Name
-        bidirectional = $bidirectionalCheck.Checked
-        strata_port = $strataPort
-        last_updated = (Get-Date).ToString("o")
-    }
-    
-    $config | ConvertTo-Json | Set-Content (Join-Path $configDir "fallback-config.json")
-    
-    [System.Windows.Forms.MessageBox]::Show(
-        "Fallback configured:`n`nPrimary: $($primaryModel.FriendlyName)`nFallback: $($fallbackModel.FriendlyName)`nBidirectional: $($bidirectionalCheck.Checked)",
-        "Success"
-    )
+    $lblTask.Text = "Task status: config saved — ready"
+    $lblLive.Text = "Live model: $($Get-LiveModel)"
+    Write-Host "Config saved."
 })
-$form.Controls.Add($saveButton)
+$form.Controls.Add($btnSave)
 
-# Load existing config (portable path)
-$configFile = Join-Path $env:LOCALAPPDATA "hermes\fallback-config.json"
-if (Test-Path $configFile) {
-    try {
-        $config = Get-Content $configFile | ConvertFrom-Json
-        if ($config.primary_model) {
-            $idx = ($modelList | Where-Object { $_.Name -eq $config.primary_model }).Name
-            if ($idx) {
-                $primaryCombo.SelectedIndex = ($modelList.Name.IndexOf($idx))
-            }
-        }
-        if ($config.fallback_model) {
-            $idx = ($modelList | Where-Object { $_.Name -eq $config.fallback_model }).Name
-            if ($idx) {
-                $fallbackCombo.SelectedIndex = ($modelList.Name.IndexOf($idx))
-            }
-        }
-        if ($config.bidirectional) {
-            $bidirectionalCheck.Checked = $config.bidirectional
-        }
-        if ($config.strata_port) {
-            $strataPort = $config.strata_port
-        }
-    } catch {
-        # Ignore config errors
-    }
-}
-
-# Close button
-$closeButton = New-Object System.Windows.Forms.Button
-$closeButton.Text = "Close"
-$closeButton.Location = New-Object System.Drawing.Point(520, 270)
-$closeButton.Size = New-Object System.Drawing.Size(100, 40)
-$closeButton.Add_Click({
-    $form.Close()
+# Refresh status button
+$btnRefresh = New-Object Windows.Forms.Button
+$btnRefresh.Text = "Refresh status"
+$btnRefresh.Location = New-Object Drawing.Point(190, 520)
+$btnRefresh.Size = New-Object Drawing.Size(140, 30)
+$btnRefresh.Add_Click({
+    $lblLive.Text = "Live model: $($Get-LiveModel)"
+    if (Test-Path $EventsFile) { $txtHist.Text = (Get-Content $EventsFile -Tail 20) -join "`r`n" }
 })
-$form.Controls.Add($closeButton)
+$form.Controls.Add($btnRefresh)
 
-# Show form
-[void]$form.ShowDialog()
+$form.ShowDialog()
